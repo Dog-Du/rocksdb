@@ -31,6 +31,10 @@ class Logger;
 // For simplicity and performance, the current implementation requires
 // num_probes to be a multiple of two and <= 10.
 //
+// - 一个仅用于内存的布隆过滤器，永远不会以可能导致模式不兼容的方式进行序列化。支持可选的锁无关并发访问。
+// - 此实现也适用于通常更偏好速度而非最大准确性的应用程序：大约 0.9x 的布隆过滤器操作延迟换取 1.1x 的误报率。
+// - 对于 1% 的误报率，这意味着由误报触发的查找延迟应该小于布隆过滤器操作成本的约 100 倍。
+// - 为了简单性和性能，当前实现要求 `num_probes` 是 2 的倍数且 <= 10。
 class DynamicBloom {
  public:
   // allocator: pass allocator to bloom filter, hence trace the usage of memory
@@ -42,6 +46,13 @@ class DynamicBloom {
   //                      it to be allocated, like:
   //                         sysctl -w vm.nr_hugepages=20
   //                     See linux doc Documentation/vm/hugetlbpage.txt
+  // - `allocator`：将分配器传递给布隆过滤器，从而跟踪内存使用情况
+  // - `total_bits`：布隆过滤器的固定总位数
+  // - `num_probes`：单个键的哈希探测次数
+  // - `hash_func`：自定义哈希函数
+  // - `huge_page_tlb_size`：如果 >0，尝试从该页面大小内的大页 TLB 分配布隆字节。需要为其预留大页，例如：
+  // - `sysctl -w vm.nr_hugepages=20`
+  // - 参见 linux 文档 Documentation/vm/hugetlbpage.txt
   explicit DynamicBloom(Allocator* allocator, uint32_t total_bits,
                         uint32_t num_probes = 6, size_t huge_page_tlb_size = 0,
                         Logger* logger = nullptr);

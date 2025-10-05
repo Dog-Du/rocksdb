@@ -205,6 +205,8 @@ bool MemTable::ShouldFlushNow() {
   // This constant variable can be interpreted as: if we still have more than
   // "kAllowOverAllocationRatio * kArenaBlockSize" space left, we'd try to over
   // allocate one more block.
+  // - 在很多情况下，我们无法分配与缓冲区大小完全匹配的 arena 块。因此我们必须决定是过度分配还是分配不足。
+  // - 这个常量变量可以解释为：如果我们还有超过 "kAllowOverAllocationRatio * kArenaBlockSize" 的空间剩余，我们会尝试再过度分配一个块。
   const double kAllowOverAllocationRatio = 0.6;
 
   // range deletion use skip list which allocates all memeory through `arena_`
@@ -255,6 +257,16 @@ bool MemTable::ShouldFlushNow() {
   // NOTE: the average percentage of waste space of this approach can be counted
   // as: "arena block size * 0.25 / write buffer size". User who specify a small
   // write buffer size and/or big arena block size may suffer.
+  // 在此代码路径中，Arena 已经分配了其"最后一个块"，这意味着总分配内存大小要么是：
+  // (1) "适度"过度分配内存（不超过 0.6 * arena block size），或者
+  // (2) 分配的内存小于写入缓冲区大小，但我们会在此停止，因为如果分配新的 arena 块，我们会过度分配太多（arena 块大小的一半）内存。
+  // 无论哪种情况，为了避免过度分配，最后一个块会在其使用率达到某个比例时停止分配，我们仔细选择"0.75 满"作为停止条件，
+  // 因为它以极大的简洁性解决了以下问题：如果下一个插入条目的大小大于 AllocatedAndUnused() 怎么办？
+  // 答案是：如果条目大小也大于 0.25 * kArenaBlockSize，会为其分配专用块；
+  // 否则 arena 无论如何都会跳过 AllocatedAndUnused() 并分配新的、空的常规块。无论哪种情况，我们都会过度过度分配。
+  // 因此，将最后一个块设置为最多"0.75 满"可以避免这两种情况。
+  // 注意：这种方法浪费空间的平均百分比可以计算为："arena block size * 0.25 / write buffer size"。
+  // 指定小写入缓冲区大小和/或大 arena 块大小的用户可能会受到影响。
   return arena_.AllocatedAndUnused() < kArenaBlockSize / 4;
 }
 
@@ -941,7 +953,7 @@ Status MemTable::Add(SequenceNumber s, ValueType type,
   //  checksum     : char[moptions_.protection_bytes_per_key]
   uint32_t key_size = static_cast<uint32_t>(key.size());
   uint32_t val_size = static_cast<uint32_t>(value.size());
-  uint32_t internal_key_size = key_size + 8;
+  uint32_t internal_key_size = key_size + 8; // 8 == Squence and Type.
   const uint32_t encoded_len = VarintLength(internal_key_size) +
                                internal_key_size + VarintLength(val_size) +
                                val_size + moptions_.protection_bytes_per_key;

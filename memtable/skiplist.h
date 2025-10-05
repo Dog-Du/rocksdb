@@ -15,6 +15,11 @@
 // while the read is in progress.  Apart from that, reads progress
 // without any internal locking or synchronization.
 //
+// 线程安全
+// ------------
+// 写入需要外部同步，最可能的是一个互斥锁。
+// 读取需要保证SkipList不会在读取期间被销毁。
+// 除了这个保证，读取不需要任何内部锁定或同步。
 // Invariants:
 //
 // (1) Allocated nodes are never deleted until the SkipList is
@@ -26,6 +31,11 @@
 // Only Insert() modifies the list, and it is careful to initialize
 // a node and use release-stores to publish the nodes in one or
 // more lists.
+//
+// 不变量：
+// (1) 分配的节点不会在SkipList销毁之前被删除。这被保证因为我们的代码不会删除任何skip list节点。
+// (2) 除了next/prev指针，Node的其余部分在链接到SkipList之后是不可变的。
+// 只有Insert()会修改列表，它会小心地初始化一个节点并使用 release-stores 来发布节点到列表中。
 //
 // ... prev vs. next pointer ordering ...
 //
@@ -133,6 +143,10 @@ class SkipList {
   // i up to max_height_ is the predecessor of prev_[0] and prev_height_
   // is the height of prev_[0].  prev_[0] can only be equal to head before
   // insertion, in which case max_height_ and prev_height_ are 1.
+  // prev_ 用于优化顺序插入模式。
+  // 对于 up to max_height_ 的 i，prev_[i] 是 prev_[0] 的前驱。
+  // prev_height_ 是 prev_[0] 的高度。
+  // prev_[0] 只能在插入之前等于 head_，在这种情况下 max_height_ 和 prev_height_ 都是 1。
   int32_t prev_height_;
   Node** prev_;
 
@@ -305,16 +319,25 @@ SkipList<Key, Comparator>::FindGreaterOrEqual(const Key& key) const {
   // to exit early on equality and the result wouldn't even be correct.
   // A concurrent insert might occur after FindLessThan(key) but before
   // we get a chance to call Next(0).
+  // 注意：
+  // 看起来我们似乎可以通过实现这个函数作为 FindLessThan(key)->Next(0) 来减少重复代码，
+  // 但我们在相等时无法退出，并且结果甚至不正确。
+  // 一个并发的插入可能会发生在 FindLessThan(key) 之后，但在我们有机会调用 Next(0) 之前。
+
   Node* x = head_;
   int level = GetMaxHeight() - 1;
   Node* last_bigger = nullptr;
   while (true) {
     assert(x != nullptr);
-    Node* next = x->Next(level);
+    Node* next = x->Next(level);  // 获取节点 x 在 level 层级上的下一个节点
     // Make sure the lists are sorted
+    // 断言1：列表是排序的，这个断言是显然的，如果如果 x == head，无数据，next == nullptr，无数据，KeyIsAfterNode(next->key, x)，表明排序。
     assert(x == head_ || next == nullptr || KeyIsAfterNode(next->key, x));
     // Make sure we haven't overshot during our search
+    // 断言2：我们没有在搜索期间超过
+    // 表示 key 大于 x 的 key，否则就是搜索超过了 key 但是却没有返回，这不对。
     assert(x == head_ || KeyIsAfterNode(key, x));
+
     int cmp =
         (next == nullptr || next == last_bigger) ? 1 : compare_(next->key, key);
     if (cmp == 0 || (cmp > 0 && level == 0)) {
@@ -340,7 +363,9 @@ SkipList<Key, Comparator>::FindLessThan(const Key& key, Node** prev) const {
   while (true) {
     assert(x != nullptr);
     Node* next = x->Next(level);
+    // 断言1：表示排序
     assert(x == head_ || next == nullptr || KeyIsAfterNode(next->key, x));
+    // 断言2：没有超过
     assert(x == head_ || KeyIsAfterNode(key, x));
     if (next != last_not_after && KeyIsAfterNode(key, next)) {
       // Keep searching in this list
@@ -464,6 +489,10 @@ void SkipList<Key, Comparator>::Insert(const Key& key) {
     // of prev_[0], and prev_height_ refers to prev_[0].  Inside Insert
     // prev_[0..max_height - 1] is the predecessor of key.  Switch from
     // the external state to the internal
+    // 在此方法外部，prev_[1..max_height_] 是 prev_[0] 的前身
+    // prev_height_ 指的是 prev_[0]。在方法内部插入
+    // prev_[0..max_height - 1] 是 key 的前身。从
+    // 外部状态切换到内部状态
     for (int i = 1; i < prev_height_; i++) {
       prev_[i] = prev_[0];
     }
@@ -471,6 +500,10 @@ void SkipList<Key, Comparator>::Insert(const Key& key) {
     // TODO(opt): we could use a NoBarrier predecessor search as an
     // optimization for architectures where memory_order_acquire needs
     // a synchronization instruction.  Doesn't matter on x86
+
+    // TODO(opt): 我们可以使用 NoBarrier 前导搜索作为
+    // 针对 memory_order_acquire 需要
+    // 同步指令的架构的优化。在 x86 上无所谓
     FindLessThan(key, prev_);
   }
 
@@ -491,6 +524,12 @@ void SkipList<Key, Comparator>::Insert(const Key& key) {
     // the loop below.  In the former case the reader will
     // immediately drop to the next level since nullptr sorts after all
     // keys.  In the latter case the reader will use the new node.
+    // 无需任何同步即可修改 max_height_，
+    // 并发读取器也是如此。观察 max_height_ 的新值的并发读取器将看到以下两种值：
+    // 来自 head_ 的新层级指针的旧值（nullptr），或在下面的循环中设置的新值。
+    // 在前一种情况下，读取器将
+    // 立即下降到下一层级，因为 nullptr 在所有键之后排序。
+    // 在后一种情况下，读取器将使用新节点。
     max_height_.StoreRelaxed(height);
   }
 

@@ -16,6 +16,13 @@
 // 0 to sizeof(void*)-1 bytes, and the space savings are sizeof(void*)
 // bytes, so despite the padding the space used is always less than
 // SkipList<const char*, ..>.
+// InlineSkipList 派生于 SkipList，但是优化了内存布局，要求 key 的存储通过 skip
+// list 实例分配。 对于常见的 SkipList<const char*, Cmp> 情况，这节省了每个 skip
+// list 节点 1 个指针，并且提高了缓存局部性， 代价是使用 AllocateAligned 而不是
+// Allocate 分配 key，这会导致一些未使用的填充。 未使用的填充大小为 0 到
+// sizeof(void*)-1 字节，空间节省为 sizeof(void*)
+// 字节，因此尽管有填充，使用的空间总是小于 SkipList<const char*, ..>。
+//
 //
 // Thread safety -------------
 //
@@ -25,6 +32,12 @@
 // InlineSkipList will not be destroyed while the read is in progress.
 // Apart from that, reads progress without any internal locking or
 // synchronization.
+//
+// 线程安全 -------------
+// 通过 Insert 插入需要外部同步，最可能是互斥锁。
+// InsertConcurrently 可以安全地与读取和其他并发插入并发调用。
+// 读取需要保证 InlineSkipList 在读取期间不会被销毁。
+// 除了这一点，读取不需要任何内部锁定或同步。
 //
 // Invariants:
 //
@@ -37,6 +50,14 @@
 // Only Insert() modifies the list, and it is careful to initialize a
 // node and use release-stores to publish the nodes in one or more lists.
 //
+// ... prev vs. next pointer ordering ...
+//
+// 不变量:
+// (1) 分配的节点在 InlineSkipList 销毁之前不会被删除。
+// 这由代码保证，因为我们永远不会删除任何 skip list 节点。
+// (2) Node 的内容除了 next/prev 指针之外是不可变的，在 Node 被链接到
+// InlineSkipList 之后。 只有 Insert() 修改列表，它小心地初始化一个节点并使用
+// release-stores 发布一个或多个列表。
 // ... prev vs. next pointer ordering ...
 //
 
@@ -95,6 +116,10 @@ class InlineSkipList {
   //
   // REQUIRES: nothing that compares equal to key is currently in the list.
   // REQUIRES: no concurrent calls to any of inserts.
+  //
+  // 插入一个由 AllocateKey 分配的 key，在实际 key 值被填充后。
+  // 要求: 当前列表中没有与 key 相等的元素。
+  // 要求: 没有并发调用任何插入。
   bool Insert(const char* key);
 
   // Inserts a key allocated by AllocateKey with a hint of last insert
@@ -107,15 +132,27 @@ class InlineSkipList {
   //
   // REQUIRES: nothing that compares equal to key is currently in the list.
   // REQUIRES: no concurrent calls to any of inserts.
+  //
+  // 插入一个由 AllocateKey 分配的 key 带有 skip-list 最后一个插入位置的提示。
+  // 如果 hint 指向 nullptr，一个新 hint 将被填充，可以用于后续调用。
+  // 可以用于优化有多个 key 组的情况，每个 key 可能插入到与同一组中最后一个插入
+  // key 相近的位置。 一个例子是顺序插入。 要求: 当前列表中没有与 key
+  // 相等的元素。 要求: 没有并发调用任何插入。
   bool InsertWithHint(const char* key, void** hint);
 
   // Like InsertConcurrently, but with a hint
   //
   // REQUIRES: nothing that compares equal to key is currently in the list.
   // REQUIRES: no concurrent calls that use same hint
+  //
+  // 与 InsertConcurrently 类似，但带有 hint。
+  // 要求: 当前列表中没有与 key 相等的元素。
+  // 要求: 没有并发调用使用相同 hint 的插入。
   bool InsertWithHintConcurrently(const char* key, void** hint);
 
   // Like Insert, but external synchronization is not required.
+  //
+  // 与 Insert 类似，但不需要外部同步。
   bool InsertConcurrently(const char* key);
 
   // Inserts a node into the skip list.  key must have been allocated by
@@ -133,6 +170,18 @@ class InlineSkipList {
   // inserted immediately after the splice.  allow_partial_splice_fix ==
   // false has worse running time for the non-sequential case O(log N),
   // but a better constant factor.
+  //
+  // 插入一个由 AllocateKey 分配并已经被调用者填充的 key。
+  // 如果 UseCAS 为
+  // true，则外部同步不是必需的，否则此方法不能与任何其他插入并发调用。
+  //
+  // 无论 UseCAS 是否为 true，splice 必须由当前线程独占拥有。
+  // 如果 allow_partial_splice_fix 为 true，则插入的成本是摊销 O(log D)，其中 D
+  // 是 splice 到插入 key 的距离（测量为插入的中间节点数）。
+  // 注意这个边界对于顺序插入是非常好的！
+  // 如果 allow_partial_splice_fix 为 false，则除非当前 key 插入在 splice
+  // 之后，否则将忽略现有的 splice。 allow_partial_splice_fix == false
+  // 对于非顺序情况 O(log N) 的运行时间更差，但常数因子更好。
   template <bool UseCAS>
   bool Insert(const char* key, Splice* splice, bool allow_partial_splice_fix);
 
@@ -221,6 +270,9 @@ class InlineSkipList {
   // seq_splice_ is a Splice used for insertions in the non-concurrent
   // case.  It caches the prev and next found during the most recent
   // non-concurrent insertion.
+  //
+  // seq_splice_ 是一个 Splice 用于非并发插入。
+  // 它缓存了最近一次非并发插入的 prev 和 next。
   Splice* seq_splice_;
 
   inline int GetMaxHeight() const { return max_height_.LoadRelaxed(); }
@@ -247,6 +299,12 @@ class InlineSkipList {
   // @param out_of_order_node If not null, will validate the order of visited
   // nodes. If a pair of out-of-order nodes n1 and n2 are found, n1 will be
   // returned and *out_of_order_node will be set to n2.
+  //
+  // 返回大于等于 key 的最小节点。
+  // 如果没有这样的节点，返回 nullptr。
+  // @param out_of_order_node 如果非空，将验证访问的节点的顺序。
+  // 如果找到一对 out-of-order 节点 n1 和 n2，n1 将被返回并 *out_of_order_node
+  // 将被设置为 n2。
   Node* FindGreaterOrEqual(const char* key, Node** out_of_order_node) const;
 
   // Returns the latest node with a key < key.
@@ -256,6 +314,14 @@ class InlineSkipList {
   // @param out_of_order_node If not null, will validate the order of visited
   // nodes. If a pair of out-of-order nodes n1 and n2 are found, n1 will be
   // returned and *out_of_order_node will be set to n2.
+  //
+  // 返回小于 key 的最大节点。
+  // 如果没有这样的节点，返回 head_。
+  // 如果 prev 非空，将填充 prev[level] 为 "level" 的上一节点指针，对于
+  // [0..max_height_-1] 的每个 level。
+  // @param out_of_order_node 如果非空，将验证访问的节点的顺序。
+  // 如果找到一对 out-of-order 节点 n1 和 n2，n1 将被返回并 *out_of_order_node
+  // 将被设置为 n2。
   Node* FindLessThan(const char* key, Node** out_of_order_node) const;
 
   // Return the last node in the list.
@@ -271,12 +337,20 @@ class InlineSkipList {
   // point to a node that is before the key, and after should point to
   // a node that is after the key.  after should be nullptr if a good after
   // node isn't conveniently available.
+  //
+  // 遍历单个 level 的列表，设置 *out_prev 为 key 之前的最后一个节点，设置
+  // *out_next 为 key 之后的第一个节点。 假设 key 不在 skip list 中。 在
+  // entry，before 指向一个在 key 之前的节点，after 指向一个在 key 之后的节点。
+  // after 应该为 nullptr 如果一个好的 after 节点不方便可用。
   template <bool prefetch_before>
   void FindSpliceForLevel(const DecodedKey& key, Node* before, Node* after,
                           int level, Node** out_prev, Node** out_next);
 
   // Recomputes Splice levels from highest_level (inclusive) down to
   // lowest_level (inclusive).
+  //
+  // 从最高 level (inclusive) 到最低 level (inclusive) 重新计算 Splice 的
+  // level。
   void RecomputeSpliceLevels(const DecodedKey& key, Splice* splice,
                              int recompute_level);
 
@@ -293,6 +367,11 @@ struct InlineSkipList<Comparator>::Splice {
   // all higher levels.  It is _not_ required that prev_[i]->Next(i) ==
   // next_[i] (it probably did at some point in the past, but intervening
   // or concurrent operations might have inserted nodes in between).
+  //
+  // Splice 的不变量是 prev_[i+1].key <= prev_[i].key < next_[i].key <=
+  // next_[i+1].key 对于所有 i。 这意味着如果一个 key 被 prev_[i] 和 next_[i]
+  // 包围，那么它被所有更高 level 包围。 它 _不_ 要求 prev_[i]->Next(i) ==
+  // next_[i] (它可能在过去某一点是这样，但插入的节点可能在中间)。
   int height_ = 0;
   Node** prev_;
   Node** next_;
@@ -303,6 +382,11 @@ struct InlineSkipList<Comparator>::Splice {
 // after the struct, and the next_ pointers for nodes with height > 1 are
 // stored immediately _before_ the struct.  This avoids the need to include
 // any pointer or sizing data, which reduces per-node memory overheads.
+//
+// Node 数据类型更像是自定义管理的内存中的指针而不是传统的 C++ 结构。
+// key 存储在结构之后的字节中，对于 height > 1 的节点，next_
+// 指针存储在结构之前。
+// 这避免了需要包含任何指针或大小数据，这减少了每个节点的内存开销。
 template <class Comparator>
 struct InlineSkipList<Comparator>::Node {
   // Stores the height of the node in the memory location normally used for
@@ -325,6 +409,9 @@ struct InlineSkipList<Comparator>::Node {
   // Accessors/mutators for links.  Wrapped in methods so we can add
   // the appropriate barriers as necessary, and perform the necessary
   // addressing trickery for storing links below the Node in memory.
+  //
+  // 访问器/修改器用于链接。
+  // 包装在方法中，所以我们可以在必要时添加适当的屏障，并执行必要的地址技巧来存储链接。
   Node* Next(int n) {
     assert(n >= 0);
     // Use an 'acquire load' so that we observe a fully initialized
@@ -359,6 +446,7 @@ struct InlineSkipList<Comparator>::Node {
   void InsertAfter(Node* prev, int level) {
     // NoBarrier_SetNext() suffices since we will add a barrier when
     // we publish a pointer to "this" in prev.
+    // 不需要屏障，因为我们将在 prev 中发布一个指向 "this" 的指针。
     NoBarrier_SetNext(level, prev->NoBarrier_Next(level));
     prev->SetNext(level, this);
   }
@@ -366,6 +454,12 @@ struct InlineSkipList<Comparator>::Node {
  private:
   // next_[0] is the lowest level link (level 0).  Higher levels are
   // stored _earlier_, so level 1 is at next_[-1].
+  //
+  // next_[0] 是最低 level 的链接 (level 0)。
+  // 更高 level 存储在 _earlier_，所以 level 1 在 next_[-1]。
+  // 这个结构体 next_ <= 0 的部分表示 next_ 指针，next_ > 0 的部分表示 key
+  // 的数据域。 通过这种方式优化了内存布局，减少了内存开销。
+  // [&1, &2][&next_[0]][....key....]
   AcqRelAtomic<Node*> next_[1];
 };
 
@@ -611,6 +705,7 @@ InlineSkipList<Comparator>::FindLessThan(const char* key,
 template <class Comparator>
 typename InlineSkipList<Comparator>::Node*
 InlineSkipList<Comparator>::FindLast() const {
+  // 不断向右查找，因为 skiplist 中没有存尾指针。
   Node* x = head_;
   int level = GetMaxHeight() - 1;
   while (true) {
@@ -647,6 +742,21 @@ InlineSkipList<Comparator>::FindRandomEntry() const {
   // [...]
   // level 0 nodes: lvl_nodes={#56,#57,#58,#59}. Randomly pick $57.
   // Return Node #57.
+  //
+  // 我们从最高层开始。
+  // 对于每一层，我们查看该层的所有节点，
+  // 然后随机选择其中一个。然后递减层级
+  // 并重复此过程。
+  // 例如：假设 GetMaxHeight()=5，共有 #100 个元素（节点）。
+  // 第4层节点：lvl_nodes={#1, #15, #67, #84}。随机选择 #15。
+  // 我们将考虑 #15（包含）和 #67（不包含）之间的所有节点。
+  // #67 在这里被称为 'limit_node'。
+  // 第3层节点：lvl_nodes={#15, #21, #45, #51}。随机选择
+  // #51。#67 仍然是 'limit_node'。
+  // [...]
+  // 第0层节点：lvl_nodes={#56,#57,#58,#59}。随机选择 #57。
+  // 返回节点 #57。
+  //
   std::vector<Node*> lvl_nodes;
   Random* rnd = Random::GetTLSInstance();
   int level = GetMaxHeight() - 1;
@@ -712,6 +822,38 @@ uint64_t InlineSkipList<Comparator>::ApproximateNumEntries(
   // filtering from level l to l+1 has no more information about levels
   // 0 .. l-1 than we can get from level l. The structure of RandomHeight() is
   // a clue to these correlations and independences.
+  //
+  // 给定范围内给定层级的条目数量，就实际条目数量（第0层）而言，
+  // 遵循二项分布，这可以很好地用泊松分布来近似。
+  // 其标准差为 sqrt(x)，其中 x 是该层级的期望条目数（均值），
+  // 而 x 的最佳预测因子是观察到的条目数（在该层级）。
+  // 为了预测第0层的条目数，我们使用 x * kBranching ^ level。
+  // 从标准差来看，P99+ 相对误差约为 3 * sqrt(x) / x。
+  // 因此，一个合理的方法是找到至少包含一些适度常数条目数的最小区间层级。
+  // 例如，至少约40个条目时，我们期望P99+相对误差（近似精度）约为50% = 3 *
+  // sqrt(40) / 40； P95误差约为30%；P75误差小于20%。
+  //
+  // 然而，这种方法存在两个问题和一个观察：
+  // * 在较大（底部）层级上的指针追踪由于缓存层次结构效应而慢得多，
+  //   所以当结果较小时，尽管遍历相似数量的条目，
+  //   获取结果将显著变慢。（我们可以在指针追踪流水线方面做得更聪明，
+  //   但这很复杂。）
+  // * 较大（底部）层级也具有较低的方差，因为有机会（或确定性）
+  //   到达第0层并返回精确答案。
+  // * 对于查询规划应用，我们也可以容忍小结果上的更多方差，
+  //   因为错误估计的影响可能较小。
+  //
+  // 这些因素指向一种方法，其中我们对更高层级有更高的最小阈值样本数，
+  //   对更低层级有更低的阈值（见下面的sufficient_samples）。
+  // 这似乎产生了大致一致的相对误差（标准差约20%，大结果时更小）
+  // 和大致一致的查询时间，约为两次memtable点查询的时间。
+  //
+  // 工程观察：很容易认为考虑我们在更高层级已经发现的条目数，
+  // 而不仅仅是第一个有足够样本数的迭代层级，会产生更准确的估计。
+  // 但这不起作用，因为数据的特定相关性和独立性：
+  // 每个更高层级只是其下一层级的独立概率过滤。
+  // 从层级l到l+1的过滤不会比我们从层级l能得到的关于层级0..l-1的更多信息。
+  // RandomHeight()的结构是这些相关性和独立性的线索。
 
   Node* lb = head_;
   Node* ub = nullptr;
@@ -803,6 +945,12 @@ InlineSkipList<Comparator>::AllocateNode(size_t key_size, int height) {
   // however, so that it can perform the proper links.  Since we're not
   // using the pointers at the moment, StashHeight temporarily borrow
   // storage from next_[0] for that purpose.
+  //
+  // 一旦我们将节点链接到跳表中，我们实际上不需要知道它的高度，
+  // 因为我们可以隐式地使用我们遍历到层级h的节点这一事实来知道
+  // h是该节点的有效层级。但是，我们需要将高度传递给Insert步骤，
+  // 以便它能够执行适当的链接。由于我们目前没有使用指针，
+  // StashHeight临时借用next_[0]的存储空间来实现这个目的。
   x->StashHeight(height);
   return x;
 }
@@ -903,8 +1051,14 @@ template <class Comparator>
 void InlineSkipList<Comparator>::RecomputeSpliceLevels(const DecodedKey& key,
                                                        Splice* splice,
                                                        int recompute_level) {
+  // 主要目的：
+  // 修复Splice的不变量：当跳表结构发生变化时（如插入新节点），需要重新计算Splice中每个层级的prev_和next_指针，以维护Splice的不变量
+  // 从指定层级向下重新计算：从recompute_level-1开始，逐层向下重新计算到第0层
   assert(recompute_level > 0);
   assert(recompute_level <= splice->height_);
+
+  // 从 recompute_level - 1 开始计算，因为 recompute_level
+  // 是紧迫的，所以只需要从上向下计算即可。
   for (int i = recompute_level - 1; i >= 0; --i) {
     FindSpliceForLevel<true>(key, splice->prev_[i + 1], splice->next_[i + 1], i,
                              &splice->prev_[i], &splice->next_[i]);
@@ -922,6 +1076,9 @@ bool InlineSkipList<Comparator>::Insert(const char* key, Splice* splice,
 
   int max_height = max_height_.LoadRelaxed();
   while (height > max_height) {
+    // compare-and-swap(expected=max_height, desired=height)。
+    // 失败时会把传入的 max_height 更新为当前的原子值，因此下一轮用的是最新的
+    // max_height。
     if (max_height_.CasWeakRelaxed(max_height, height)) {
       // successfully updated it
       max_height = height;
@@ -937,6 +1094,9 @@ bool InlineSkipList<Comparator>::Insert(const char* key, Splice* splice,
     // Either splice has never been used or max_height has grown since
     // last use.  We could potentially fix it in the latter case, but
     // that is tricky.
+    //
+    // 要么这个 splice 从未被使用过，要么自上次使用以来 max_height 已经增大。
+    // 后者理论上可以修复，但实现起来比较棘手。
     splice->prev_[max_height] = head_;
     splice->next_[max_height] = nullptr;
     splice->height_ = max_height;
@@ -970,6 +1130,31 @@ bool InlineSkipList<Comparator>::Insert(const char* key, Splice* splice,
     // A good strategy is probably to be pessimistic for seq_splice_,
     // optimistic if the caller actually went to the work of providing
     // a Splice.
+    //
+    // Splice 用来括住一个 key 时，只可能变得宽松，不可能变得紧迫。因为 skiplist
+    // 不支持删除操作。 Splice 是一个有效且高度合适的 splice，它能括住某个 key，
+    // 但它能括住当前这个 key 吗？我们需要对其进行校验，
+    // 并重新计算 splice 的一部分（level 0 到 recompute_height-1），
+    // 这部分应覆盖所有不能括住新 key 的层级。
+    // 有几种合理的选择，因为我们需要在节省的工作量与
+    // 为校验 Splice 额外进行的比较之间做权衡。
+    //
+    // 一种策略是在底层（level 0）不能括住时，直接重新计算
+    // 原 splice 的全部高度。这种做法是悲观的，假设我们要么能
+    // 获得一次完美的 Splice 命中（增强顺序插入），要么没有局部性。
+    //
+    // 另一种策略是沿着 Splice 的层级向上走，直到找到一个
+    // 能括住该 key 的层级。该策略使 Splice 的提示在其他情况下也有帮助：
+    // 它将插入从 O(log N) 变为 O(log D)，其中 D 是由产生该 Splice 的 key
+    // 到当前插入之间的节点数量（无论新 key 在 splice 之前还是之后，
+    // 插入都能得到帮助）。如果你能用 key 的前缀把它直接映射到
+    // O(sqrt(N)) 个 Splice 中最近的那个，并且我们让 splice 在读路径中
+    // 也能作为提示使用，那么我们就得到了 Oshman 和 Shavit 的 SkipTrie，
+    // 其查找与插入为 O(log log N)（相比跳表为 O(log N)）。
+    //
+    // 我们用 allow_partial_splice_fix 来控制这种悲观策略。
+    // 一个可能较好的策略是：对 seq_splice_ 采取悲观策略；
+    // 如果调用方确实提供了一个 Splice，则采取乐观策略。
     while (recompute_height < max_height) {
       if (splice->prev_[recompute_height]->Next(recompute_height) !=
           splice->next_[recompute_height]) {
@@ -982,6 +1167,13 @@ bool InlineSkipList<Comparator>::Insert(const char* key, Splice* splice,
         // our budget of comparisons, so always move up even if we are
         // pessimistic about
         // our chances of success.
+        //
+        // 因为我们每次进行操作可以认为有一个成本上限，为了减少这个成本，不能在较低层直接进行紧缩操作。
+        // 在这一层 splice 并不紧密，说明在这个位置发生过一些插入但没有更新
+        // splice。 我们可能只是一点点过期，但如果 splice
+        // 非常过期，修复它的代价将是 O(N)。
+        // 我们还没有用掉比较操作的预算，所以即使对成功几率持悲观态度，也要总是向上提升一层继续检查。
+        // 因为向上检查可以减少时间复杂度，
         ++recompute_height;
       } else if (splice->prev_[recompute_height] != head_ &&
                  !KeyIsAfterNode(key_decoded,
@@ -1018,6 +1210,8 @@ bool InlineSkipList<Comparator>::Insert(const char* key, Splice* splice,
     RecomputeSpliceLevels(key_decoded, splice, recompute_height);
   }
 
+  // 现在 key 一定在 splice 之内。不过因为中间发生了插入，splice 可能变得松弛。
+  // 考虑这样的事情：因为 splice 不会松弛，那么不断重试即可完成并发安全的插入。
   bool splice_is_valid = true;
   if (UseCAS) {
     for (int i = 0; i < height; ++i) {
@@ -1047,12 +1241,20 @@ bool InlineSkipList<Comparator>::Insert(const char* key, Splice* splice,
         // search, because it should be unlikely that lots of nodes have
         // been inserted between prev[i] and next[i]. No point in using
         // next[i] as the after hint, because we know it is stale.
+        //
+        // CAS 失败了，我们需要重新计算 prev 和 next。
+        // 重新搜索时尝试使用不同的层级大概率没有帮助，因为在 prev[i] 和 next[i]
+        // 之间插入了大量节点的情况不太可能发生。 也没有必要把 next[i]
+        // 当作“之后”的提示，因为我们知道它已经过期了。
         FindSpliceForLevel<false>(key_decoded, splice->prev_[i], nullptr, i,
                                   &splice->prev_[i], &splice->next_[i]);
 
         // Since we've narrowed the bracket for level i, we might have
         // violated the Splice constraint between i and i-1.  Make sure
         // we recompute the whole thing next time.
+        // 由于我们在第 i 层把括住区间收紧了，可能打破了 i 与 i-1 层之间的
+        // Splice 约束。 确保下次把整个东西重新计算一遍。
+        // Splice 约束是指：prev_[i+1] <= prev_[i] < next_[i] <= next_[i+1].
         if (i > 0) {
           splice_is_valid = false;
         }

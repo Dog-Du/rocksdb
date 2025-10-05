@@ -164,7 +164,7 @@ enum class CompactionReason : int {
 const char* GetCompactionReasonString(CompactionReason compaction_reason);
 
 // When adding flush reason, make sure to also update `GetFlushReasonString()`.
-enum class FlushReason : int {
+enum class  FlushReason : int {
   kOthers = 0x00,
   kGetLiveFiles = 0x01,
   kShutDown = 0x02,
